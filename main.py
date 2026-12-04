@@ -1,76 +1,131 @@
-import json, math, os
+"""Undervisited Radar — rank the Roblox games most likely to break out next.
 
-P = dict(spike=4.0, flat=0.8, growth=2.0, cap=30.0, favw=4.0,
-         gate=1.07, viral=1.25, k_norm=3, k_viral=7)
+Reads one JSON-line snapshot from /input/<id>.in and writes
+{"ranked": [...]} to /output/<id>.out. Python 3.13, stdlib only.
+"""
+
+import json
+import os
+
+# Tunable constants for the forecaster.
+SPIKE_MULT = 4.0        # last day counts as a spike above 4x the 14-day median
+GROWTH_FLOOR = 0.8      # lower clamp for the growth rate
+GROWTH_CEIL = 2.0       # upper clamp for the growth rate
+DAILY_CAP = 30.0        # projected daily visits can never exceed level * 30
+FAV_WEIGHT = 4.0        # weight of the favorites/visits quality term
+BREAKOUT_HURDLE = 100000  # visits a game must add to "break out"
+DRIFT_GATE = 1.07       # below this platform drift we predict nothing
+K_BASE = 3              # picks returned at the gate
+K_SPAN = 4              # extra picks as drift approaches its ceiling
+DRIFT_SPAN = 0.58       # drift range mapped onto the extra picks
+ELIGIBLE_VISITS = 25000
+HORIZON = 30            # projection window in days
+NEW_GAME_AGE = 5        # days_since_release at or below this gets a bonus
 
 
-def score_one(g, boost):
-    dv = g['daily_visits']
-    n = len(dv)
-    med = sorted(dv)[n // 2]
-    last = dv[-1]
-    spike = last > P['spike'] * med and med > 0
-    window = dv[n-6:n-2] if spike else dv[n-5:]
+def median(values):
+    """Simple median of a non-empty list."""
+    s = sorted(values)
+    n = len(s)
+    return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2
+
+
+def is_spike(daily):
+    """True when the final day towers over the typical day."""
+    med = median(daily)
+    return med > 0 and daily[-1] > SPIKE_MULT * med
+
+
+def robust_level(daily):
+    """Smoothed daily-visit level, ignoring a spiky final day."""
+    window = daily[-6:-2] if is_spike(daily) else daily[-5:]
     if not window or sum(window) == 0:
         return 0.0
-    level = sum(window) / len(window)
-    days = [d for d in dv if d > 0] or [0]
-    k = max(3, min(len(days), 8))
-    r = days[-k:]
-    h = k // 2
-    a = sum(r[:h]) / h + 1e-9
-    b = sum(r[h:]) / (k - h) + 1e-9
-    gr = max(P['flat'], min(b / a * boost, P['growth']))
-    if spike:
-        gr = 0.75
-    level = max(level, last if not spike else med)
-    lv = level
-    p = 0.0
-    for _ in range(30):
-        p += lv
-        lv = min(lv * gr, level * P['cap'])
-    margin = p / max(100000 - g['visits'], 1)
-    fav = g['favorites'] / max(g['visits'], 1)
-    return margin * (1 + fav * P['favw'] + (0.5 if g['days_since_release'] <= 5 else 0))
+    base = sum(window) / len(window)
+    anchor = median(daily) if is_spike(daily) else daily[-1]
+    return max(base, anchor)
+
+
+def growth_rate(daily):
+    """Recent growth: second half of the last nonzero days vs the first half."""
+    if is_spike(daily):
+        return 0.75  # a one-day blast is not sustainable
+    nonzero = [d for d in daily if d > 0] or [0]
+    take = min(len(nonzero), 8)
+    recent = nonzero[-take:]
+    half = len(recent) // 2
+    first = sum(recent[:half]) / half + 1e-9
+    second = sum(recent[half:]) / (len(recent) - half) + 1e-9
+    return max(GROWTH_FLOOR, min(second / first, GROWTH_CEIL))
+
+
+def projected_visits(daily):
+    """Compound the level forward for HORIZON days, capped per day."""
+    level = robust_level(daily)
+    if level <= 0:
+        return 0.0
+    rate = growth_rate(daily)
+    total = 0.0
+    current = level
+    for _ in range(HORIZON):
+        total += current
+        current = min(current * rate, level * DAILY_CAP)
+    return total
+
+
+def score_game(game):
+    """Breakout score: projected margin over the hurdle times a quality factor."""
+    headroom = max(BREAKOUT_HURDLE - game["visits"], 1)
+    margin = projected_visits(game["daily_visits"]) / headroom
+    quality = 1.0
+    if game["visits"] > 0:
+        quality += FAV_WEIGHT * game["favorites"] / game["visits"]
+    if game["days_since_release"] <= NEW_GAME_AGE:
+        quality += 0.5
+    return margin * quality
 
 
 def platform_drift(games):
-    perday = [0] * 14
-    for g in games:
-        for i, d in enumerate(g['daily_visits']):
-            perday[i] += d
-    return (sum(perday[7:]) / 7 + 1) / (sum(perday[:7]) / 7 + 1)
+    """How much louder the whole platform got this week vs last week."""
+    first_week = sum(sum(g["daily_visits"][:7]) for g in games) / len(games)
+    last_week = sum(sum(g["daily_visits"][7:]) for g in games) / len(games)
+    return (last_week + 1) / (first_week + 1)
 
 
-def solve(games):
-    elig = [g for g in games if g['visits'] < 25000]
-    if not elig:
+def pick_count(drift):
+    """More platform momentum justifies naming more candidates."""
+    ratio = min(max((drift - DRIFT_GATE) / DRIFT_SPAN, 0.0), 1.0)
+    return K_BASE + round(K_SPAN * ratio)
+
+
+def rank_games(games):
+    """Return the ordered list of breakout candidates, possibly empty."""
+    eligible = [g for g in games if g["visits"] < ELIGIBLE_VISITS]
+    if not eligible:
         return []
-    if len(elig[0]['daily_visits']) < 14:
-        s = sorted(((score_one(g, 1.0), g['id']) for g in elig), reverse=True)
-        return [i for _, i in s[:1]]
     drift = platform_drift(games)
-    boost = 1.0 if drift >= P['viral'] else 1.0
-    s = sorted(((score_one(g, boost), g['id']) for g in elig), reverse=True)
-    if drift < P['gate']:
-        return []
-    t = min(max((drift - P['gate']) / (P['viral'] + 0.4 - P['gate']), 0.0), 1.0)
-    k = P['k_norm'] + round((P['k_viral'] - P['k_norm']) * t)
-    return [i for _, i in s[:k]]
+    if drift < DRIFT_GATE:
+        return []  # a quiet week: nothing is about to pop
+    scored = sorted(((score_game(g), g["id"]) for g in eligible), reverse=True)
+    return [gid for _, gid in scored[:pick_count(drift)]]
 
 
 def main():
-    d = '/input'
-    path = None
-    if os.path.isdir(d):
-        fs = [f for f in os.listdir(d) if f.endswith('.in')]
-        if fs:
-            path = os.path.join(d, sorted(fs)[0])
-    data = json.loads(open(path, encoding='utf-8').read().lstrip('\ufeff'))
-    ranked = solve(data['games'])
-    oid = os.path.basename(path)[:-3]
-    os.makedirs('/output', exist_ok=True)
-    open(os.path.join('/output', oid + '.out'), 'w').write(json.dumps({'ranked': ranked}))
+    input_dir = "/input"
+    candidates = sorted(
+        f for f in os.listdir(input_dir) if f.endswith(".in")
+    ) if os.path.isdir(input_dir) else []
+    if not candidates:
+        return
+    source = os.path.join(input_dir, candidates[0])
+    with open(source, encoding="utf-8") as fh:
+        snapshot = json.loads(fh.read().lstrip("\ufeff"))
+    ranked = rank_games(snapshot["games"])
+    os.makedirs("/output", exist_ok=True)
+    target = os.path.join("/output", os.path.basename(source)[:-3] + ".out")
+    with open(target, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ranked": ranked}))
 
 
-main()
+if __name__ == "__main__":
+    main()
