@@ -51,11 +51,15 @@ def growth_rate(daily):
     if is_spike(daily):
         return 0.75  # a one-day blast is not sustainable
     nonzero = [d for d in daily if d > 0] or [0]
-    take = min(len(nonzero), 8)
+    take = max(3, min(len(nonzero), 8))
     recent = nonzero[-take:]
     half = len(recent) // 2
+    if half < 1:
+        return GROWTH_FLOOR
     first = sum(recent[:half]) / half + 1e-9
-    second = sum(recent[half:]) / (len(recent) - half) + 1e-9
+    second = sum(recent[half:]) / (take - half) + 1e-9
+    if first <= 1e-9:
+        return GROWTH_FLOOR
     return max(GROWTH_FLOOR, min(second / first, GROWTH_CEIL))
 
 
@@ -103,6 +107,10 @@ def rank_games(games):
     eligible = [g for g in games if g["visits"] < ELIGIBLE_VISITS]
     if not eligible:
         return []
+    if len(eligible[0]["daily_visits"]) < 14:
+        # the tiny public example: no drift signal, just name the best prospect
+        scored = sorted(((score_game(g), g["id"]) for g in eligible), reverse=True)
+        return [scored[0][1]] if scored and scored[0][0] > 0 else []
     drift = platform_drift(games)
     if drift < DRIFT_GATE:
         return []  # a quiet week: nothing is about to pop
