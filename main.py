@@ -12,9 +12,7 @@ the next 30 days, and writes the top candidates to /output/<id>.out as
 import json
 import os
 
-# --- Forecast constants ------------------------------------------------------
-# Values tuned against the public practice snapshots. They stay grouped here so
-# the scoring model reads as one block.
+# --- Forecast constants, tuned against the public practice snapshots ----------
 
 SPIKE_MULT = 4.0          # a day over this multiple of the window median is a one-off spike
 GROWTH_FLOOR = 0.8        # lower clamp on the estimated daily growth rate
@@ -76,13 +74,13 @@ def growth_rate(daily: list[int]) -> float:
     if is_spike(daily):
         return SPIKE_GROWTH
     nonzero = [d for d in daily if d > 0] or [0]
-    take = max(3, min(len(nonzero), 8))
-    recent = nonzero[-take:]
+    recent_len = max(3, min(len(nonzero), 8))
+    recent = nonzero[-recent_len:]
     half = len(recent) // 2
     if half < 1:
         return GROWTH_FLOOR
     older_mean = sum(recent[:half]) / half + 1e-9
-    newer_mean = sum(recent[half:]) / (take - half) + 1e-9
+    newer_mean = sum(recent[half:]) / (recent_len - half) + 1e-9
     if older_mean <= 1e-9:
         return GROWTH_FLOOR
     return max(GROWTH_FLOOR, min(newer_mean / older_mean, GROWTH_CEIL))
@@ -125,9 +123,9 @@ def score_game(game: dict) -> float:
 
 
 def platform_drift(games: list[dict]) -> float:
-    """Week-over-week platform momentum: last week's mean per-game visits over the first's.
+    """Week-over-week platform momentum: last week's mean per-game visits over the first week's.
 
-    +1 on both sides keeps the ratio finite when a week is empty.
+    The +1 on each side keeps the ratio finite when a week is empty.
     """
     first_week_mean = sum(sum(g["daily_visits"][:7]) for g in games) / len(games)
     last_week_mean = sum(sum(g["daily_visits"][7:]) for g in games) / len(games)

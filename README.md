@@ -55,7 +55,11 @@ near-zero weeks). The consequences:
 
 ## Implementation
 
-- Python 3.13, standard library only, single `main.py`.
+- Python 3.13, standard library only: `main.py` is the whole entry.
+- `sanity_test.py` runs a synthetic 300-game 14-day snapshot and a 20-game
+  7-day variant through the entry and checks the grader's invariants — valid
+  JSON, at most 10 unique eligible ids, and a total runtime well under the
+  2-second cap.
 - Work is linear in games x days, so a 300-game snapshot finishes in
   milliseconds — well under the 2-second budget.
 
